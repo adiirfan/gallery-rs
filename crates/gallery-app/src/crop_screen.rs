@@ -37,8 +37,18 @@ pub enum Action {
     Close,
     /// Saved; the new file's name.
     Saved(String),
+    /// Saved in-vault edited photo bytes (zero plaintext disk writes).
+    SavedVault { name: String, bytes: Vec<u8> },
     /// SAVE AS…: convert this picture with the crop applied.
     SaveAs(Crop),
+}
+
+pub struct VaultCropSource {
+    pub name: String,
+    pub mime: String,
+    pub raw_bytes: Arc<Vec<u8>>,
+    pub preview: Option<(u32, u32, Vec<u8>)>,
+    pub full: (u32, u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,12 +70,18 @@ enum Drag {
     Slider,
 }
 
-type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
+enum SaveOutcome {
+    Public(Result<String, String>),
+    Vault(Result<(String, Vec<u8>), String>),
+}
+
+type Outcome = Arc<Mutex<Option<SaveOutcome>>>;
 
 pub struct CropScreen {
     app: AndroidApp,
     d: f32,
     item: MediaItem,
+    vault: Option<VaultCropSource>,
     crop: Crop,
     /// The picture's upright size, once known.
     full: (u32, u32),
@@ -89,6 +105,7 @@ impl CropScreen {
             app: app.clone(),
             d,
             item,
+            vault: None,
             crop: Crop::default(),
             full,
             tex: None,
@@ -102,6 +119,50 @@ impl CropScreen {
             error: None,
             program: None,
         }
+    }
+
+    pub fn new_vault(app: &AndroidApp, d: f32, src: VaultCropSource) -> CropScreen {
+        let full = (src.full.0.max(1), src.full.1.max(1));
+        let item = MediaItem {
+            id: 0,
+            kind: gallery_core::media::Kind::Image,
+            w: full.0,
+            h: full.1,
+            orientation: 0,
+            duration_ms: 0,
+            size: src.raw_bytes.len() as u64,
+            taken_ms: 0,
+            modified_ms: 0,
+            added_ms: 0,
+            favourite: false,
+            bucket_id: 0,
+            name: src.name.clone(),
+            folder: String::new(),
+            mime: src.mime.clone(),
+            expires_ms: 0,
+        };
+        CropScreen {
+            app: app.clone(),
+            d,
+            item,
+            vault: Some(src),
+            crop: Crop::default(),
+            full,
+            tex: None,
+            upload: None,
+            asked: false,
+            drag: Drag::None,
+            at: (0.0, 0.0),
+            press: None,
+            last: None,
+            saving: None,
+            error: None,
+            program: None,
+        }
+    }
+
+    pub fn is_vault(&self) -> bool {
+        self.vault.is_some()
     }
 
     pub fn item(&self) -> &MediaItem {
@@ -201,6 +262,9 @@ impl CropScreen {
         }
         let b = self.buttons_rect(&f);
         if b.contains(x, y) {
+            if self.vault.is_some() {
+                return Some([Btn::Rotate, Btn::Flip][(((x - b.x) / b.w) * 2.0) as usize % 2]);
+            }
             return Some([Btn::Rotate, Btn::Flip, Btn::SaveAs][(((x - b.x) / b.w) * 3.0) as usize % 3]);
         }
         None
@@ -292,18 +356,34 @@ impl CropScreen {
 
     fn start_save(&mut self) {
         let out: Outcome = Arc::default();
-        let (app, item, crop, full, o) = (self.app.clone(), self.item.clone(), self.crop, self.full, out.clone());
-        std::thread::Builder::new()
-            .name("crop-save".into())
-            .spawn(move || {
-                let r = crate::crop_save::save(&app, &item, crop, full);
-                if let Err(e) = &r {
-                    log::warn!("crop save: {e}");
-                }
-                *o.lock().unwrap() = Some(r);
-                holo_platform::waker::wake();
-            })
-            .expect("crop-save thread");
+        let (app, crop, full, o) = (self.app.clone(), self.crop, self.full, out.clone());
+        if let Some(v) = self.vault.as_ref() {
+            let (name, mime, raw) = (v.name.clone(), v.mime.clone(), v.raw_bytes.clone());
+            std::thread::Builder::new()
+                .name("crop-save-vault".into())
+                .spawn(move || {
+                    let r = crate::crop_save::save_vault(&app, &name, &mime, &raw, crop, full);
+                    if let Err(e) = &r {
+                        log::warn!("vault crop save: {e}");
+                    }
+                    *o.lock().unwrap() = Some(SaveOutcome::Vault(r));
+                    holo_platform::waker::wake();
+                })
+                .expect("crop-save-vault thread");
+        } else {
+            let item = self.item.clone();
+            std::thread::Builder::new()
+                .name("crop-save".into())
+                .spawn(move || {
+                    let r = crate::crop_save::save(&app, &item, crop, full);
+                    if let Err(e) = &r {
+                        log::warn!("crop save: {e}");
+                    }
+                    *o.lock().unwrap() = Some(SaveOutcome::Public(r));
+                    holo_platform::waker::wake();
+                })
+                .expect("crop-save thread");
+        }
         self.saving = Some(out);
     }
 
@@ -312,8 +392,9 @@ impl CropScreen {
         let Some(r) = self.saving.as_ref().and_then(|o| o.lock().unwrap().take()) else { return Action::None };
         self.saving = None;
         match r {
-            Ok(name) => Action::Saved(name),
-            Err(e) => {
+            SaveOutcome::Public(Ok(name)) => Action::Saved(name),
+            SaveOutcome::Vault(Ok((name, bytes))) => Action::SavedVault { name, bytes },
+            SaveOutcome::Public(Err(e)) | SaveOutcome::Vault(Err(e)) => {
                 self.error = Some((Instant::now(), e));
                 Action::None
             }
@@ -329,18 +410,26 @@ impl CropScreen {
         self.last = Some(f);
         if !self.asked {
             self.asked = true;
-            let max = (f.w as u32, f.h as u32);
-            jobs.want(vec![Job::Full { id: self.item.id, orientation: self.item.orientation, max }]);
-        }
-        for done in jobs.take() {
-            if let Done::Full { id, w, h, full, rgba } = done
-                && id == self.item.id
-                && self.tex.is_none()
-            {
-                if full.0 > 0 && full.1 > 0 {
-                    self.full = full;
+            if let Some(v) = self.vault.as_mut() {
+                if let Some((w, h, rgba)) = v.preview.take() {
+                    self.upload = Upload::start(gl, w, h, rgba);
                 }
-                self.upload = Upload::start(gl, w, h, rgba);
+            } else {
+                let max = (f.w as u32, f.h as u32);
+                jobs.want(vec![Job::Full { id: self.item.id, orientation: self.item.orientation, max }]);
+            }
+        }
+        if self.vault.is_none() {
+            for done in jobs.take() {
+                if let Done::Full { id, w, h, full, rgba } = done
+                    && id == self.item.id
+                    && self.tex.is_none()
+                {
+                    if full.0 > 0 && full.1 > 0 {
+                        self.full = full;
+                    }
+                    self.upload = Upload::start(gl, w, h, rgba);
+                }
             }
         }
         if let Some(u) = self.upload.take() {
@@ -479,10 +568,15 @@ impl CropScreen {
             }
         }
 
-        // ROTATE, FLIP, SAVE AS…
+        // ROTATE, FLIP (plus SAVE AS… for public photos)
         let b = self.buttons_rect(&f);
-        let bw = b.w / 3.0;
-        for (i, (btn, label)) in [(Btn::Rotate, "ROTATE"), (Btn::Flip, "FLIP"), (Btn::SaveAs, "SAVE AS…")].into_iter().enumerate() {
+        let btns: &[(Btn, &str)] = if self.vault.is_some() {
+            &[(Btn::Rotate, "ROTATE"), (Btn::Flip, "FLIP")]
+        } else {
+            &[(Btn::Rotate, "ROTATE"), (Btn::Flip, "FLIP"), (Btn::SaveAs, "SAVE AS…")]
+        };
+        let bw = b.w / btns.len() as f32;
+        for (i, &(btn, label)) in btns.iter().enumerate() {
             let x = b.x + bw * i as f32;
             if self.press == Some(btn) {
                 batch.rect(Rect::new(x, b.y, bw, b.h), accent.with_alpha(0.3), 0.0);

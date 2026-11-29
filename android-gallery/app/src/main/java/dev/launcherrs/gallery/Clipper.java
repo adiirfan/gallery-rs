@@ -45,12 +45,22 @@ final class Clipper {
     /** Write the clip into `fd` (closed here). Returns null when it worked,
      *  otherwise a message for the owner. Runs on the caller's thread. */
     static String run(Context c, long id, long startUs, long endUs, boolean exact, boolean keepSound, int fd) {
-        Uri uri = original(c, id);
+        return runSource(c, original(c, id), 0, startUs, endUs, exact, keepSound, fd);
+    }
+
+    /** Clip an encrypted Private Vault video directly via VaultDataSource into `fd`. */
+    static String runVault(long vaultHandle, long startUs, long endUs, boolean exact, boolean keepSound, int fd) {
+        return runSource(null, null, vaultHandle, startUs, endUs, exact, keepSound, fd);
+    }
+
+    private static String runSource(Context c, Uri uri, long vaultHandle, long startUs, long endUs, boolean exact, boolean keepSound, int fd) {
         try (ParcelFileDescriptor out = ParcelFileDescriptor.adoptFd(fd)) {
             MediaMuxer mux = new MediaMuxer(out.getFileDescriptor(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             try {
-                details(c, uri, mux);
-                String err = exact ? exact(c, uri, mux, startUs, endUs, keepSound) : instant(c, uri, mux, startUs, endUs, keepSound);
+                details(c, uri, vaultHandle, mux);
+                String err = exact
+                        ? exact(c, uri, vaultHandle, mux, startUs, endUs, keepSound)
+                        : instant(c, uri, vaultHandle, mux, startUs, endUs, keepSound);
                 if (err == null) mux.stop();
                 return err;
             } finally {
@@ -62,11 +72,31 @@ final class Clipper {
         }
     }
 
+    private static VaultDataSource openExtractor(MediaExtractor ex, Context c, Uri uri, long vaultHandle) throws Exception {
+        if (vaultHandle > 0) {
+            long h = MainActivity.vaultStreamClone(vaultHandle);
+            if (h <= 0) throw new IllegalStateException("vault stream closed");
+            VaultDataSource ds = new VaultDataSource(h);
+            ex.setDataSource(ds);
+            return ds;
+        }
+        ex.setDataSource(c, uri, null);
+        return null;
+    }
+
     /** Which way up, and where it was filmed. */
-    private static void details(Context c, Uri uri, MediaMuxer mux) {
+    private static void details(Context c, Uri uri, long vaultHandle, MediaMuxer mux) {
         MediaMetadataRetriever r = new MediaMetadataRetriever();
+        VaultDataSource ds = null;
         try {
-            r.setDataSource(c, uri);
+            if (vaultHandle > 0) {
+                long h = MainActivity.vaultStreamClone(vaultHandle);
+                if (h <= 0) return;
+                ds = new VaultDataSource(h);
+                r.setDataSource(ds);
+            } else {
+                r.setDataSource(c, uri);
+            }
             String rot = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
             if (rot != null) mux.setOrientationHint(Integer.parseInt(rot));
             String loc = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_LOCATION);
@@ -81,6 +111,7 @@ final class Clipper {
             Log.w("gallery", "clip: reading video details failed", e);
         } finally {
             try { r.release(); } catch (Exception ignored) {}
+            if (ds != null) ds.close();
         }
     }
 
@@ -107,10 +138,11 @@ final class Clipper {
     }
 
     /** Copy the stored frames, starting at the key frame at or before the start. */
-    private static String instant(Context c, Uri uri, MediaMuxer mux, long startUs, long endUs, boolean keepSound) throws Exception {
+    private static String instant(Context c, Uri uri, long vaultHandle, MediaMuxer mux, long startUs, long endUs, boolean keepSound) throws Exception {
         MediaExtractor ex = new MediaExtractor();
+        VaultDataSource ds = null;
         try {
-            ex.setDataSource(c, uri, null);
+            ds = openExtractor(ex, c, uri, vaultHandle);
             int v = track(ex, "video/"), a = keepSound ? track(ex, "audio/") : -1;
             if (v < 0) return FAILED;
             // Where the copy really starts: the key frame at or before the start.
@@ -152,6 +184,7 @@ final class Clipper {
             return written > 0 ? null : FAILED;
         } finally {
             ex.release();
+            if (ds != null) ds.close();
         }
     }
 
@@ -181,18 +214,28 @@ final class Clipper {
     }
 
     /** About the original's video bit rate. */
-    private static int bitRate(Context c, Uri uri, MediaFormat f, int w, int h, int fps) {
+    private static int bitRate(Context c, Uri uri, long vaultHandle, MediaFormat f, int w, int h, int fps) {
         int rate = number(f, MediaFormat.KEY_BIT_RATE, 0);
         if (rate <= 0) {
             MediaMetadataRetriever r = new MediaMetadataRetriever();
+            VaultDataSource ds = null;
             try {
-                r.setDataSource(c, uri);
+                if (vaultHandle > 0) {
+                    long ch = MainActivity.vaultStreamClone(vaultHandle);
+                    if (ch > 0) {
+                        ds = new VaultDataSource(ch);
+                        r.setDataSource(ds);
+                    }
+                } else {
+                    r.setDataSource(c, uri);
+                }
                 String s = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE);
                 // The whole file's rate: leave some for the sound.
                 if (s != null) rate = (int) (Long.parseLong(s) * 9 / 10);
             } catch (Exception ignored) {
             } finally {
                 try { r.release(); } catch (Exception ignored) {}
+                if (ds != null) ds.close();
             }
         }
         if (rate <= 0) rate = (int) Math.min(Integer.MAX_VALUE, (long) w * h * fps / 5);
@@ -200,13 +243,14 @@ final class Clipper {
     }
 
     /** Decode and encode the video so it starts and ends right at the handles. */
-    private static String exact(Context c, Uri uri, MediaMuxer mux, long startUs, long endUs, boolean keepSound) throws Exception {
+    private static String exact(Context c, Uri uri, long vaultHandle, MediaMuxer mux, long startUs, long endUs, boolean keepSound) throws Exception {
         MediaExtractor vx = new MediaExtractor();
         MediaExtractor ax = null;
+        VaultDataSource vds = null, ads = null;
         MediaCodec dec = null, enc = null;
         Surface surface = null;
         try {
-            vx.setDataSource(c, uri, null);
+            vds = openExtractor(vx, c, uri, vaultHandle);
             int v = track(vx, "video/");
             if (v < 0) return FAILED;
             MediaFormat in = vx.getTrackFormat(v);
@@ -217,7 +261,7 @@ final class Clipper {
             int fps = Math.max(1, number(in, MediaFormat.KEY_FRAME_RATE, 30));
             MediaFormat out = MediaFormat.createVideoFormat(outMime, w, h);
             out.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            out.setInteger(MediaFormat.KEY_BIT_RATE, bitRate(c, uri, in, w, h, fps));
+            out.setInteger(MediaFormat.KEY_BIT_RATE, bitRate(c, uri, vaultHandle, in, w, h, fps));
             out.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
             out.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
             try {
@@ -237,7 +281,7 @@ final class Clipper {
             ByteBuffer abuf = null;
             if (keepSound) {
                 ax = new MediaExtractor();
-                ax.setDataSource(c, uri, null);
+                ads = openExtractor(ax, c, uri, vaultHandle);
                 a = track(ax, "audio/");
                 if (a >= 0) {
                     ax.selectTrack(a);
@@ -316,6 +360,8 @@ final class Clipper {
             if (surface != null) surface.release();
             vx.release();
             if (ax != null) ax.release();
+            if (vds != null) vds.close();
+            if (ads != null) ads.close();
         }
     }
 

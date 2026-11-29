@@ -175,4 +175,34 @@ final class MediaActions {
     static boolean canManageMedia(Context c) {
         return Build.VERSION.SDK_INT >= 31 && MediaStore.canManageMedia(c);
     }
+
+    /** Real filesystem path for a MediaStore item, or empty string if unavailable. */
+    static String mediaPath(Context c, long id, boolean video) {
+        String p = pathOf(c.getContentResolver(), Thumbs.uri(id, video));
+        return p != null ? p : "";
+    }
+
+    /** Delete original file after encrypting into Private Vault and notify MediaStore. */
+    static boolean deletePathAndScan(Context c, long id, boolean video, String path) {
+        boolean deleted = false;
+        if (path != null && !path.isEmpty()) {
+            File f = new File(path);
+            if (f.exists()) deleted = f.delete();
+        }
+        try {
+            int rows = c.getContentResolver().delete(Thumbs.uri(id, video), null, null);
+            if (rows > 0) deleted = true;
+        } catch (Exception ignored) {}
+        if (path != null && !path.isEmpty()) {
+            MediaScannerConnection.scanFile(c, new String[] {path}, null, null);
+        }
+        return deleted;
+    }
+
+    /** Tell MediaStore about a file restored out of Private Vault. */
+    static void scanFile(Context c, String path) {
+        if (path != null && !path.isEmpty()) {
+            MediaScannerConnection.scanFile(c, new String[] {path}, null, null);
+        }
+    }
 }

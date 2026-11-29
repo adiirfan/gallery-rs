@@ -15,6 +15,9 @@
     <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
     <!-- Android 12+: delete, restore and favourite without a confirm box each time, once allowed. -->
     <uses-permission android:name="android.permission.MANAGE_MEDIA" />
+    <!-- Shared Private Vault (.HoloVault) across Holo Files, Gallery, and Video. -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- Only for "Check for updates" in settings, and only when tapped. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />

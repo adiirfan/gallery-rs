@@ -31,6 +31,7 @@ mod saving;
 mod settings_screen;
 mod system;
 mod thumbs;
+mod vault_screen;
 mod widgets;
 
 use std::time::{Duration, Instant};
@@ -79,6 +80,8 @@ fn android_main(app: AndroidApp) {
         actions::purge_expired(&app, actions::now_ms());
     }
     let mut bin: Option<bin_screen::BinScreen> = None;
+    let mut vault: Option<vault_screen::VaultScreen> = None;
+    let mut closed_vaults: Vec<vault_screen::VaultScreen> = Vec::new();
     let thumbs = Thumbs::new(&app);
     let d0 = app.config().density().unwrap_or(160) as f32 / 160.0;
     let mut photos = Photos::new(d0, Filter::All, None);
@@ -166,6 +169,23 @@ fn android_main(app: AndroidApp) {
                     }
                     MainEvent::TerminateWindow { .. } => {
                         motion::save();
+                        // Auto-lock Private Vault (and any active vault editor) whenever the app leaves
+                        // the screen (unless Android's BiometricPrompt overlay is currently showing).
+                        if !vault_screen::is_biometric_prompt_active(&app) {
+                            if crop.as_ref().is_some_and(|c| c.is_vault()) {
+                                if let Some(c) = crop.take() {
+                                    if let Some(g) = gfx.as_ref() { c.free(g.gl()); }
+                                }
+                            }
+                            if clip.as_ref().is_some_and(|c| c.is_vault()) {
+                                if let Some(c) = clip.take() {
+                                    if let Some(g) = gfx.as_ref() { c.free(g.gl()); }
+                                }
+                            }
+                            if let Some(mut vs) = vault.take() {
+                                vs.lock_and_cleanup(gfx.as_ref().map(|g| g.gl()), renderer.as_mut());
+                            }
+                        }
                         // Left while showing another app's photo (Home, not
                         // Back): that app is no longer waiting, so the next
                         // Back goes to the grid instead of leaving the gallery.
@@ -177,6 +197,9 @@ fn android_main(app: AndroidApp) {
                     MainEvent::Resume { .. } => {
                         // Back from Android's settings: it may have changed.
                         manage_stale = true;
+                        if let Some(vs) = vault.as_mut() {
+                            vs.on_resume();
+                        }
                         sched.request_redraw();
                     }
                     MainEvent::WindowResized { .. }
@@ -196,9 +219,16 @@ fn android_main(app: AndroidApp) {
             sched.request_redraw();
         }
         let input = input::drain(&app);
-        // Search: what's typed picks the results; the keyboard's Search key
-        // puts the keyboard away so the results can be seen.
-        if let Some(a) = album.as_mut().filter(|a| a.is_search()) {
+        // Keyboard routing: Private Vault password dialogs take priority over Search.
+        if let Some(vs) = vault.as_mut()
+            && vs.wants_keyboard()
+        {
+            let txt = keyboard::take().map(|st| st.text);
+            let act = keyboard::take_action();
+            if vs.on_keyboard(txt, act) {
+                sched.request_redraw();
+            }
+        } else if let Some(a) = album.as_mut().filter(|a| a.is_search()) {
             if let Some(st) = keyboard::take() {
                 a.set_query(&st.text);
                 sched.request_redraw();
@@ -228,6 +258,14 @@ fn android_main(app: AndroidApp) {
                         closed_clips.extend(clip.take());
                         if let Some(v) = viewer.as_mut() {
                             v.toast(format!("Saved as {name}"));
+                        }
+                    }
+                    clip_screen::Action::SavedVaultFile { name, temp_path } => {
+                        closed_clips.extend(clip.take());
+                        if let Some(vs) = vault.as_mut() {
+                            vs.import_edited_video(name, temp_path);
+                        } else {
+                            let _ = std::fs::remove_file(temp_path);
                         }
                     }
                     clip_screen::Action::Picked(range) => {
@@ -268,6 +306,12 @@ fn android_main(app: AndroidApp) {
                         closed_crops.extend(crop.take());
                         if let Some(v) = viewer.as_mut() {
                             v.toast(format!("Saved as {name}"));
+                        }
+                    }
+                    crop_screen::Action::SavedVault { name, bytes } => {
+                        closed_crops.extend(crop.take());
+                        if let Some(vs) = vault.as_mut() {
+                            vs.import_edited_photo(name, bytes);
                         }
                     }
                     crop_screen::Action::SaveAs(cr) => {
@@ -358,6 +402,15 @@ fn android_main(app: AndroidApp) {
             if let Some((picker, chosen)) = move_pick.as_mut() {
                 match picker.touch(t) {
                     albums_screen::Action::Photos => move_pick = None,
+                    albums_screen::Action::Vault => {
+                        let chosen = std::mem::take(chosen);
+                        move_pick = None;
+                        photos.end_selection();
+                        if let Some(a) = album.as_mut() {
+                            a.end_selection();
+                        }
+                        vault = Some(vault_screen::VaultScreen::open(&app, photos_density(&app), chosen));
+                    }
                     albums_screen::Action::Open(target) => {
                         let chosen = std::mem::take(chosen);
                         move_pick = None;
@@ -372,6 +425,29 @@ fn android_main(app: AndroidApp) {
                         }
                     }
                     _ => {}
+                }
+                continue;
+            }
+            if let Some(vs) = vault.as_mut() {
+                match vs.touch(t) {
+                    vault_screen::Action::None => {}
+                    vault_screen::Action::Close => closed_vaults.extend(vault.take()),
+                    vault_screen::Action::EditPhoto(src) => {
+                        crop = Some(crop_screen::CropScreen::new_vault(&app, photos_density(&app), src));
+                    }
+                    vault_screen::Action::EditVideo(src) => {
+                        clip = Some(clip_screen::ClipScreen::new_vault(
+                            &app,
+                            photos_density(&app),
+                            src.handle,
+                            src.name,
+                            src.size,
+                            src.dur_ms,
+                            src.w,
+                            src.h,
+                            src.orientation,
+                        ));
+                    }
                 }
                 continue;
             }
@@ -409,6 +485,7 @@ fn android_main(app: AndroidApp) {
                     match albums.touch(t) {
                         albums_screen::Action::None => {}
                         albums_screen::Action::Photos => on_albums = false,
+                        albums_screen::Action::Vault => vault = Some(vault_screen::VaultScreen::open(&app, photos_density(&app), Vec::new())),
                         albums_screen::Action::Bin => bin = Some(open_bin(&app, system_bin, photos_density(&app))),
                         albums_screen::Action::Open(a) => {
                             let mut grid = Photos::new(photos_density(&app), a.filter, Some(a.name));
@@ -539,14 +616,26 @@ fn android_main(app: AndroidApp) {
             }
             sched.request_redraw();
         }
-        if let Some(c) = clip.as_mut()
-            && let clip_screen::Action::Saved(name) = c.poll()
-        {
-            closed_clips.extend(clip.take());
-            if let Some(v) = viewer.as_mut() {
-                v.toast(format!("Saved as {name}"));
+        if let Some(c) = clip.as_mut() {
+            match c.poll() {
+                clip_screen::Action::Saved(name) => {
+                    closed_clips.extend(clip.take());
+                    if let Some(v) = viewer.as_mut() {
+                        v.toast(format!("Saved as {name}"));
+                    }
+                    sched.request_redraw();
+                }
+                clip_screen::Action::SavedVaultFile { name, temp_path } => {
+                    closed_clips.extend(clip.take());
+                    if let Some(vs) = vault.as_mut() {
+                        vs.import_edited_video(name, temp_path);
+                    } else {
+                        let _ = std::fs::remove_file(temp_path);
+                    }
+                    sched.request_redraw();
+                }
+                _ => {}
             }
-            sched.request_redraw();
         }
         if let Some(c) = crop.as_mut() {
             match c.poll() {
@@ -557,8 +646,46 @@ fn android_main(app: AndroidApp) {
                     }
                     sched.request_redraw();
                 }
+                crop_screen::Action::SavedVault { name, bytes } => {
+                    closed_crops.extend(crop.take());
+                    if let Some(vs) = vault.as_mut() {
+                        vs.import_edited_photo(name, bytes);
+                    }
+                    sched.request_redraw();
+                }
                 crop_screen::Action::None => {}
                 _ => {}
+            }
+        }
+        if let Some(vs) = vault.as_mut() {
+            let (dirty, act) = vs.poll();
+            if dirty {
+                sched.request_redraw();
+            }
+            match act {
+                vault_screen::Action::None => {}
+                vault_screen::Action::Close => {
+                    closed_vaults.extend(vault.take());
+                    sched.request_redraw();
+                }
+                vault_screen::Action::EditPhoto(src) => {
+                    crop = Some(crop_screen::CropScreen::new_vault(&app, photos_density(&app), src));
+                    sched.request_redraw();
+                }
+                vault_screen::Action::EditVideo(src) => {
+                    clip = Some(clip_screen::ClipScreen::new_vault(
+                        &app,
+                        photos_density(&app),
+                        src.handle,
+                        src.name,
+                        src.size,
+                        src.dur_ms,
+                        src.w,
+                        src.h,
+                        src.orientation,
+                    ));
+                    sched.request_redraw();
+                }
             }
         }
         if input.back {
@@ -585,6 +712,10 @@ fn android_main(app: AndroidApp) {
                 }
             } else if move_pick.is_some() {
                 move_pick = None;
+            } else if let Some(vs) = vault.as_mut() {
+                if matches!(vs.back(), vault_screen::Action::Close) {
+                    closed_vaults.extend(vault.take());
+                }
             } else if let Some(v) = viewer.as_mut() {
                 if !v.back() {
                     closed.extend(viewer.take());
@@ -681,7 +812,7 @@ fn android_main(app: AndroidApp) {
         if crop.as_ref().is_some_and(|c| c.wants_frames()) || clip.as_ref().is_some_and(|c| c.wants_frames()) || convert.as_ref().is_some_and(|c| c.wants_frames()) || gif.as_ref().is_some_and(|g| g.wants_frames()) || save_vid.as_ref().is_some_and(|s| s.wants_frames()) {
             sched.request_redraw();
         }
-        if thumbs.has_ready() || jobs.has_done() || video::frame_waiting() || actions::has_done() {
+        if thumbs.has_ready() || jobs.has_done() || video::frame_waiting() || actions::has_done() || vault.as_ref().is_some_and(|v| v.has_pending_work()) || !closed_vaults.is_empty() {
             sched.request_redraw();
         }
 
@@ -738,7 +869,11 @@ fn android_main(app: AndroidApp) {
                 for c in closed_clips.drain(..) {
                     c.free(g.gl());
                 }
-                if viewer.is_none() && crop.is_none() && clip.is_none() {
+                for mut vs in closed_vaults.drain(..) {
+                    vs.lock_and_cleanup(Some(g.gl()), Some(r));
+                }
+                let vault_viewing = vault.as_ref().is_some_and(|v| v.is_viewing());
+                if viewer.is_none() && crop.is_none() && clip.is_none() && !vault_viewing {
                     batch.rect(Rect::new(0.0, 0.0, w, h), Rgba::hex(BLACK), 0.0);
                 }
                 photos.set_density(d);
@@ -807,6 +942,10 @@ fn android_main(app: AndroidApp) {
                 } else if let Some((picker, _)) = move_pick.as_mut() {
                     picker.set_items(photos.items().clone());
                     picker.draw(g.gl(), r, &mut batch, &thumbs, frame, now)
+                } else if let Some(vs) = vault.as_mut() {
+                    vs.set_density(d);
+                    let pd = photo_draw.get_or_insert_with(|| photo_tex::PhotoDraw::new(g.gl()));
+                    (vs.draw(g.gl(), r, &mut batch, pd, frame, screen, now), Vec::new())
                 } else if let Some(st) = settings.as_mut() {
                     st.draw(g.gl(), r, &mut batch, &thumbs, frame, &gs, manage, now)
                 } else if let Some(b) = bin.as_mut() {
@@ -829,7 +968,7 @@ fn android_main(app: AndroidApp) {
                         grid_toast = None;
                     }
                 }
-                r.draw_layer(g.gl(), &batch, screen, viewer.is_none() && crop.is_none() && clip.is_none());
+                r.draw_layer(g.gl(), &batch, screen, viewer.is_none() && crop.is_none() && clip.is_none() && !vault_viewing);
                 if t0.elapsed() > SLOW {
                     log::info!("slow frame: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
                 }

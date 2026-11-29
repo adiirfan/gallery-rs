@@ -7,7 +7,7 @@ use gallery_core::convert::{Format, SizeChoice};
 use gallery_core::crop::{exif_orientation, Crop};
 use gallery_core::media::MediaItem;
 use holo_platform::jni_util::with_activity;
-use jni::objects::{JObject, JValue};
+use jni::objects::{JByteArray, JObject, JValue};
 use jni::{jni_sig, jni_str, Env};
 
 use crate::pixels::{resample, Affine, Locked};
@@ -181,4 +181,67 @@ pub fn save_as(app: &AndroidApp, item: &MediaItem, crop: Crop, full: (u32, u32),
         (Ok(_), None) => Err("Couldn't save the copy".into()),
         (Err(e), _) => Err(e),
     }
+}
+
+/// Pure-RAM crop/rotate/straighten for an encrypted Private Vault photo.
+/// Returns `(suggested_name, encoded_image_bytes)` with zero plaintext disk writes.
+pub fn save_vault(app: &AndroidApp, orig_name: &str, mime: &str, raw_bytes: &[u8], crop: Crop, full: (u32, u32)) -> Result<(String, Vec<u8>), String> {
+    let (format, ext, _) = format_for(mime);
+    let (w, h) = full;
+    let (cw, ch) = crop.output_size(w, h);
+    if cw as u64 * ch as u64 > MAX_PIXELS {
+        return Err("Too big to save on this phone".into());
+    }
+    let stem = std::path::Path::new(orig_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("photo");
+    let new_name = format!("{stem}_crop.{ext}");
+
+    let encoded = with_activity(app, |env, a| -> jni::errors::Result<Result<Vec<u8>, String>> {
+        let jraw = env.byte_array_from_slice(raw_bytes)?;
+        let src = env
+            .call_method(a, jni_str!("editWholeBytes"), jni_sig!("([B)Landroid/graphics/Bitmap;"), &[JValue::Object(&jraw)])?
+            .l()?;
+        if src.is_null() {
+            return Ok(Err("Couldn't decode the picture".into()));
+        }
+        let dst = env
+            .call_method(a, jni_str!("editBlank"), jni_sig!("(II)Landroid/graphics/Bitmap;"), &[JValue::Int(cw as i32), JValue::Int(ch as i32)])?
+            .l()?;
+        if dst.is_null() {
+            recycle(env, &src);
+            return Ok(Err("Not enough memory for a picture this big".into()));
+        }
+        {
+            let (Some(s), Some(o)) = (Locked::new(env, &src), Locked::new(env, &dst)) else {
+                recycle(env, &src);
+                recycle(env, &dst);
+                return Ok(Err("Couldn't read the picture".into()));
+            };
+            let (sw, sh) = (s.w, s.h);
+            let p0 = crop.source_point(0.0, 0.0, sw, sh);
+            let px = crop.source_point(1.0, 0.0, sw, sh);
+            let py = crop.source_point(0.0, 1.0, sw, sh);
+            let map = Affine {
+                origin: p0,
+                dx: (px.0 - p0.0, px.1 - p0.1),
+                dy: (py.0 - p0.0, py.1 - p0.1),
+            };
+            resample(&s, &o, map);
+        }
+        recycle(env, &src);
+        let out_obj = env
+            .call_method(a, jni_str!("editEncodeBitmap"), jni_sig!("(Landroid/graphics/Bitmap;II)[B"), &[JValue::Object(&dst), JValue::Int(format), JValue::Int(95)])?
+            .l()?;
+        recycle(env, &dst);
+        if out_obj.is_null() {
+            return Ok(Err("Couldn't encode the copy".into()));
+        }
+        let arr = env.cast_local::<JByteArray>(out_obj)?;
+        Ok(Ok(env.convert_byte_array(&arr)?))
+    })
+    .map_err(|e| format!("Couldn't save: {e}"))??;
+
+    Ok((new_name, encoded))
 }

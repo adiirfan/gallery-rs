@@ -12,10 +12,44 @@ final class Frames {
     private Frames() {}
 
     static void strip(Context c, long id, int count, int size, int gen) {
+        stripSource(c, id, 0, count, size, gen);
+    }
+
+    static void stripVault(long vaultHandle, int count, int size, int gen) {
+        stripSource(null, 0, vaultHandle, count, size, gen);
+    }
+
+    /** Probe [durationMs, width, height, rotation] for a vault video via MediaDataSource. */
+    static long[] videoInfoVault(long vaultHandle) {
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        VaultDataSource ds = new VaultDataSource(vaultHandle);
+        try {
+            r.setDataSource(ds);
+            long dur = 0, w = 0, h = 0, rot = 0;
+            String s = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (s != null) dur = Long.parseLong(s);
+            s = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+            if (s != null) w = Long.parseLong(s);
+            s = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+            if (s != null) h = Long.parseLong(s);
+            s = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION);
+            if (s != null) rot = Long.parseLong(s);
+            return new long[] {dur, w, h, rot};
+        } catch (Exception e) {
+            return new long[] {0, 0, 0, 0};
+        } finally {
+            try { r.release(); } catch (Exception ignored) {}
+            ds.close();
+        }
+    }
+
+    private static void stripSource(Context c, long id, long vaultHandle, int count, int size, int gen) {
         Thread t = new Thread(() -> {
             MediaMetadataRetriever r = new MediaMetadataRetriever();
+            VaultDataSource ds = vaultHandle > 0 ? new VaultDataSource(vaultHandle) : null;
             try {
-                r.setDataSource(c, Thumbs.uri(id, true));
+                if (ds != null) r.setDataSource(ds);
+                else r.setDataSource(c, Thumbs.uri(id, true));
                 long durMs = Long.parseLong(nonNull(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)));
                 int w = Integer.parseInt(nonNull(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)));
                 int h = Integer.parseInt(nonNull(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)));
@@ -48,6 +82,7 @@ final class Frames {
                 Log.w("gallery", "strip frames failed", e);
             } finally {
                 try { r.release(); } catch (Exception ignored) {}
+                if (ds != null) ds.close();
             }
         }, "strip");
         t.start();

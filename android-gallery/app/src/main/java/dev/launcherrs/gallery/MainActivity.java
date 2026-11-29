@@ -5,13 +5,20 @@ import android.app.NativeActivity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.ContentObserver;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+import android.security.keystore.KeyProperties;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
@@ -19,12 +26,23 @@ import android.text.SpannableStringBuilder;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.Arrays;
+
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 /** Android needs a Java class to start. All logic and drawing live in Rust
  *  (libgallery); this only passes Android's events to Rust and does the few
@@ -35,7 +53,10 @@ public class MainActivity extends NativeActivity {
     private ContentObserver observer;
     private Player player;
     private static final int ASK_ACCESS = 1;
-    /** Search: an invisible text box the keyboard types into; Rust draws it. */
+    private static final String VAULT_BIO_ALIAS = "holo_vault_bio_key_v1";
+    private static final String VAULT_BIO_FILE = "vault_bio.bin";
+    private volatile boolean biometricPromptActive = false;
+    /** Search / Vault password: an invisible text box the keyboard types into; Rust draws it. */
     private View input;
     private final Editable text = new SpannableStringBuilder();
 
@@ -256,6 +277,7 @@ public class MainActivity extends NativeActivity {
 
     /** Rust (drawing thread): the video player. See Player. */
     public void videoOpen(long id, int texName) { player().open(id, texName); }
+    public void videoOpenVault(long handle, int texName) { player().openVault(handle, texName); }
     public float[] videoUpdate() { return player().update(); }
     public void videoPlay() { player().play(); }
     public void videoPause() { player().pause(); }
@@ -287,8 +309,13 @@ public class MainActivity extends NativeActivity {
     public String gifVideoFinish() { return GifVideo.finish(); }
     public void gifVideoAbort() { GifVideo.abort(); }
     public void clipStrip(long id, int count, int height, int gen) { Frames.strip(this, id, count, height, gen); }
+    public void clipStripVault(long handle, int count, int height, int gen) { Frames.stripVault(handle, count, height, gen); }
+    public long[] clipVideoInfoVault(long handle) { return Frames.videoInfoVault(handle); }
     public String clipRun(long id, long startUs, long endUs, boolean exact, boolean keepSound, int fd) {
         return Clipper.run(this, id, startUs, endUs, exact, keepSound, fd);
+    }
+    public String clipRunVault(long handle, long startUs, long endUs, boolean exact, boolean keepSound, int fd) {
+        return Clipper.runVault(handle, startUs, endUs, exact, keepSound, fd);
     }
     public boolean moveOne(long id, boolean video, String rel, String name) { return MediaActions.moveOne(this, id, video, rel, name); }
     public String trashLegacy(long[] ids, boolean[] video) { return MediaActions.trashLegacy(this, ids, video); }
@@ -310,6 +337,8 @@ public class MainActivity extends NativeActivity {
     // Editing pictures (Editing.java); called from Rust worker threads.
     public android.graphics.Bitmap editRegion(long id, int x, int y, int w, int h) { return Editing.region(this, id, x, y, w, h); }
     public android.graphics.Bitmap editWhole(long id) { return Editing.whole(this, id); }
+    public android.graphics.Bitmap editWholeBytes(byte[] rawBytes) { return Editing.wholeBytes(rawBytes); }
+    public byte[] editEncodeBitmap(android.graphics.Bitmap b, int format, int quality) { return Editing.encodeBitmap(b, format, quality); }
     public android.graphics.Bitmap editBlank(int w, int h) { return Editing.blank(w, h); }
     public boolean editWrite(long srcId, android.graphics.Bitmap b, int format, int quality, int fd, boolean keepDetails, boolean noLocation) {
         return Editing.write(this, srcId, b, format, quality, fd, keepDetails, noLocation);
@@ -334,16 +363,280 @@ public class MainActivity extends NativeActivity {
         });
     }
 
-    /** Search: empty the text, and tell the keyboard to start over. */
-    public void clearText() {
+    /** Search / Vault: replace text and tell the keyboard to start over. */
+    public void setText(String initial) {
         runOnUiThread(() -> {
             BaseInputConnection.removeComposingSpans(text);
-            text.clear();
-            Selection.setSelection(text, 0);
+            text.replace(0, text.length(), initial == null ? "" : initial);
+            Selection.setSelection(text, text.length());
             ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).restartInput(input);
-            onText("", 0, 0, -1, -1);
+            onText(text.toString(), text.length(), text.length(), -1, -1);
         });
     }
+
+    /** Search: empty the text, and tell the keyboard to start over. */
+    public void clearText() { setText(""); }
+
+    // --- Shared Private Vault (.HoloVault): Storage, RAM Decode, FLAG_SECURE & Hardware TEE BiometricPrompt ---
+
+    public boolean hasAllFilesAccess() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return Environment.isExternalStorageManager();
+        }
+        return granted(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+    }
+
+    public void requestAllFilesAccess() {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                } catch (Exception e) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                    } catch (Exception ignored) {}
+                }
+            } else {
+                requestPermissions(new String[] {
+                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                }, ASK_ACCESS);
+            }
+        });
+    }
+
+    public void setSecureScreen(boolean secure) {
+        runOnUiThread(() -> {
+            if (secure) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+        });
+    }
+
+    public boolean isBiometricPromptActive() {
+        return biometricPromptActive;
+    }
+
+    public byte[] decodeVaultImage(byte[] rawBytes, int maxW, int maxH) {
+        return Pictures.decodeBytes(rawBytes, maxW, maxH);
+    }
+
+    public byte[] decodeVaultThumb(byte[] rawBytes, int size) {
+        return Pictures.decodeThumbBytes(rawBytes, size);
+    }
+
+    public byte[] videoThumbVault(long handle, int size) {
+        return Pictures.videoThumbVault(handle, size);
+    }
+
+    public String mediaPath(long id, boolean video) {
+        return MediaActions.mediaPath(this, id, video);
+    }
+
+    public boolean deletePathAndScan(long id, boolean video, String path) {
+        return MediaActions.deletePathAndScan(this, id, video, path);
+    }
+
+    public void scanFile(String path) {
+        MediaActions.scanFile(this, path);
+    }
+
+    public boolean canUseBiometrics() {
+        if (Build.VERSION.SDK_INT < 28) return false;
+        if (Build.VERSION.SDK_INT >= 30) {
+            BiometricManager bm = getSystemService(BiometricManager.class);
+            return bm != null && bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+                    == BiometricManager.BIOMETRIC_SUCCESS;
+        }
+        return getPackageManager().hasSystemFeature(PackageManager.FEATURE_FINGERPRINT);
+    }
+
+    public boolean hasVaultBiometric() {
+        return canUseBiometrics() && new File(getFilesDir(), VAULT_BIO_FILE).isFile();
+    }
+
+    public void clearVaultBiometric() {
+        File f = new File(getFilesDir(), VAULT_BIO_FILE);
+        if (f.exists()) f.delete();
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(VAULT_BIO_ALIAS)) ks.deleteEntry(VAULT_BIO_ALIAS);
+        } catch (Exception ignored) {}
+    }
+
+    private SecretKey getOrCreateBioKey(boolean recreate) throws Exception {
+        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        if (recreate && ks.containsAlias(VAULT_BIO_ALIAS)) {
+            ks.deleteEntry(VAULT_BIO_ALIAS);
+        }
+        if (ks.containsAlias(VAULT_BIO_ALIAS)) {
+            return (SecretKey) ks.getKey(VAULT_BIO_ALIAS, null);
+        }
+        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+        KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(
+                VAULT_BIO_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .setUserAuthenticationRequired(true)
+                .setInvalidatedByBiometricEnrollment(true);
+        if (Build.VERSION.SDK_INT >= 30) {
+            spec.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG);
+        }
+        kg.init(spec.build());
+        return kg.generateKey();
+    }
+
+    public void enrollVaultBiometric(byte[] masterKey32) {
+        if (Build.VERSION.SDK_INT < 28 || masterKey32 == null || masterKey32.length != 32 || !canUseBiometrics()) {
+            onVaultBioResult(0, null, "Biometrics unavailable");
+            return;
+        }
+        final byte[] keyCopy = Arrays.copyOf(masterKey32, 32);
+        runOnUiThread(() -> {
+            try {
+                SecretKey sk = getOrCreateBioKey(true);
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.ENCRYPT_MODE, sk);
+
+                BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+                        .setTitle("Enable Fingerprint Unlock")
+                        .setSubtitle("Lock your Private Vault key in hardware TEE")
+                        .setNegativeButton("Skip", getMainExecutor(), (d, w) -> {
+                            Arrays.fill(keyCopy, (byte) 0);
+                            biometricPromptActive = false;
+                            onVaultBioResult(0, null, "");
+                        })
+                        .build();
+                biometricPromptActive = true;
+                prompt.authenticate(new BiometricPrompt.CryptoObject(cipher), new CancellationSignal(),
+                        getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult res) {
+                                biometricPromptActive = false;
+                                try {
+                                    Cipher c = res.getCryptoObject().getCipher();
+                                    byte[] iv = c.getIV();
+                                    byte[] ct = c.doFinal(keyCopy);
+                                    File tmp = new File(getFilesDir(), VAULT_BIO_FILE + ".tmp");
+                                    File dst = new File(getFilesDir(), VAULT_BIO_FILE);
+                                    try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                                        fos.write(iv.length);
+                                        fos.write(iv);
+                                        fos.write(ct);
+                                    }
+                                    tmp.renameTo(dst);
+                                    onVaultBioResult(1, null, "");
+                                } catch (Exception e) {
+                                    onVaultBioResult(0, null, "Fingerprint setup failed");
+                                } finally {
+                                    Arrays.fill(keyCopy, (byte) 0);
+                                }
+                            }
+                            @Override
+                            public void onAuthenticationError(int code, CharSequence err) {
+                                biometricPromptActive = false;
+                                Arrays.fill(keyCopy, (byte) 0);
+                                onVaultBioResult(0, null, err != null ? err.toString() : "");
+                            }
+                        });
+            } catch (Exception e) {
+                biometricPromptActive = false;
+                Arrays.fill(keyCopy, (byte) 0);
+                onVaultBioResult(0, null, "Fingerprint setup unavailable");
+            }
+        });
+    }
+
+    public void unlockVaultBiometric() {
+        if (Build.VERSION.SDK_INT < 28 || !hasVaultBiometric()) {
+            onVaultBioResult(3, null, "");
+            return;
+        }
+        runOnUiThread(() -> {
+            try {
+                File f = new File(getFilesDir(), VAULT_BIO_FILE);
+                byte[] all;
+                try (FileInputStream fis = new FileInputStream(f)) {
+                    all = fis.readAllBytes();
+                }
+                if (all.length < 1 + 12 + 32 + 16) {
+                    clearVaultBiometric();
+                    onVaultBioResult(3, null, "");
+                    return;
+                }
+                int ivLen = all[0] & 0xFF;
+                byte[] iv = Arrays.copyOfRange(all, 1, 1 + ivLen);
+                byte[] ct = Arrays.copyOfRange(all, 1 + ivLen, all.length);
+
+                KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+                ks.load(null);
+                SecretKey sk = (SecretKey) ks.getKey(VAULT_BIO_ALIAS, null);
+                if (sk == null) {
+                    clearVaultBiometric();
+                    onVaultBioResult(3, null, "");
+                    return;
+                }
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, sk, new GCMParameterSpec(128, iv));
+
+                BiometricPrompt prompt = new BiometricPrompt.Builder(this)
+                        .setTitle("Unlock Private Vault")
+                        .setSubtitle("Scan your fingerprint to view private media")
+                        .setNegativeButton("Use Password", getMainExecutor(), (d, w) -> {
+                            biometricPromptActive = false;
+                            onVaultBioResult(3, null, "");
+                        })
+                        .build();
+                biometricPromptActive = true;
+                prompt.authenticate(new BiometricPrompt.CryptoObject(cipher), new CancellationSignal(),
+                        getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
+                            @Override
+                            public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult res) {
+                                biometricPromptActive = false;
+                                byte[] raw = null;
+                                try {
+                                    raw = res.getCryptoObject().getCipher().doFinal(ct);
+                                    onVaultBioResult(2, raw, "");
+                                } catch (Exception e) {
+                                    onVaultBioResult(3, null, "Unlock with vault password");
+                                } finally {
+                                    if (raw != null) Arrays.fill(raw, (byte) 0);
+                                }
+                            }
+                            @Override
+                            public void onAuthenticationError(int code, CharSequence err) {
+                                biometricPromptActive = false;
+                                if (code == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED
+                                        || code == BiometricPrompt.BIOMETRIC_ERROR_CANCELED) {
+                                    onVaultBioResult(0, null, "");
+                                } else {
+                                    onVaultBioResult(3, null, err != null ? err.toString() : "");
+                                }
+                            }
+                        });
+            } catch (KeyPermanentlyInvalidatedException e) {
+                biometricPromptActive = false;
+                clearVaultBiometric();
+                onVaultBioResult(3, null, "Biometrics changed — enter vault password");
+            } catch (Exception e) {
+                biometricPromptActive = false;
+                onVaultBioResult(3, null, "");
+            }
+        });
+    }
+
+    static native void onVaultBioResult(int kind, byte[] key32, String msg);
+    static native long vaultStreamSize(long handle);
+    static native int vaultStreamReadAt(long handle, long pos, byte[] buf, int offset, int size);
+    static native long vaultStreamClone(long handle);
+    static native void vaultStreamClose(long handle);
 
     static native void onText(String text, int selStart, int selEnd, int compStart, int compEnd);
     static native void onSearchAction();

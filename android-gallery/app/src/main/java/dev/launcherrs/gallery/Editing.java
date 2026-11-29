@@ -70,6 +70,66 @@ final class Editing {
         }
     }
 
+    /** Decode decrypted vault photo bytes upright at full resolution strictly in RAM. */
+    static Bitmap wholeBytes(byte[] rawBytes) {
+        if (rawBytes == null || rawBytes.length == 0) return null;
+        try {
+            Bitmap b;
+            if (Build.VERSION.SDK_INT >= 28) {
+                ImageDecoder.Source src = ImageDecoder.createSource(java.nio.ByteBuffer.wrap(rawBytes));
+                b = ImageDecoder.decodeBitmap(src, (d, info, s) -> d.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE));
+            } else {
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                b = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, o);
+                if (b != null) {
+                    int orientation = 0;
+                    try {
+                        ExifInterface exif = new ExifInterface(new java.io.ByteArrayInputStream(rawBytes));
+                        int tag = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                        if (tag == ExifInterface.ORIENTATION_ROTATE_90) orientation = 90;
+                        else if (tag == ExifInterface.ORIENTATION_ROTATE_180) orientation = 180;
+                        else if (tag == ExifInterface.ORIENTATION_ROTATE_270) orientation = 270;
+                    } catch (Exception ignored) {}
+                    if (orientation != 0) {
+                        android.graphics.Matrix m = new android.graphics.Matrix();
+                        m.postRotate(orientation);
+                        Bitmap r = Bitmap.createBitmap(b, 0, 0, b.getWidth(), b.getHeight(), m, true);
+                        if (r != b) b.recycle();
+                        b = r;
+                    }
+                }
+            }
+            if (b != null && b.getConfig() != Bitmap.Config.ARGB_8888) {
+                Bitmap c = b.copy(Bitmap.Config.ARGB_8888, false);
+                b.recycle();
+                b = c;
+            }
+            return b;
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /** Compress an edited Bitmap strictly in RAM (zero disk writes) for encrypting back into Private Vault. */
+    static byte[] encodeBitmap(Bitmap b, int format, int quality) {
+        if (b == null) return null;
+        Bitmap work = b;
+        try {
+            if (format == JPEG && work.hasAlpha()) work = onWhite(work);
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            Bitmap.CompressFormat f = format == PNG ? Bitmap.CompressFormat.PNG
+                    : format == WEBP ? (Build.VERSION.SDK_INT >= 30 ? Bitmap.CompressFormat.WEBP_LOSSY : Bitmap.CompressFormat.WEBP)
+                    : Bitmap.CompressFormat.JPEG;
+            if (!work.compress(f, quality, out)) return null;
+            return out.toByteArray();
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        } finally {
+            if (work != b) work.recycle();
+        }
+    }
+
     static Bitmap blank(int w, int h) {
         try {
             return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);

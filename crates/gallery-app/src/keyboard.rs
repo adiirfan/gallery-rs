@@ -29,6 +29,16 @@ pub fn clear(app: &AndroidApp) {
     }
 }
 
+/// Replace the text and reset IME composing state (used when switching dialog fields).
+pub fn set_text(app: &AndroidApp, s: &str) {
+    if let Err(e) = with_activity(app, |env, a| {
+        let js = env.new_string(s)?;
+        env.call_method(a, jni_str!("setText"), jni_sig!("(Ljava/lang/String;)V"), &[JValue::Object(&js)]).map(|_| ())
+    }) {
+        log::warn!("setText failed: {e}");
+    }
+}
+
 /// The newest text since the last call.
 pub fn take() -> Option<ImeState> {
     LATEST.lock().unwrap().take()

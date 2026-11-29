@@ -32,6 +32,14 @@ final class Player {
     }
 
     synchronized void open(long id, int texName) {
+        openSource(id, 0, texName);
+    }
+
+    synchronized void openVault(long vaultHandle, int texName) {
+        openSource(0, vaultHandle, texName);
+    }
+
+    private synchronized void openSource(long id, long vaultHandle, int texName) {
         close();
         st = new SurfaceTexture(texName);
         st.setOnFrameAvailableListener(t -> MainActivity.onVideoFrame(), main);
@@ -64,7 +72,11 @@ final class Player {
         final boolean quiet = muted;
         new Thread(() -> {
             try {
-                p.setDataSource(context, Thumbs.uri(id, true));
+                if (vaultHandle > 0) {
+                    p.setDataSource(new VaultDataSource(vaultHandle));
+                } else {
+                    p.setDataSource(context, Thumbs.uri(id, true));
+                }
                 p.setSurface(out);
                 p.setVolume(quiet ? 0f : 1f, quiet ? 0f : 1f);
                 synchronized (Player.this) {
@@ -72,6 +84,7 @@ final class Player {
                     p.prepareAsync();
                 }
             } catch (Exception e) {
+                if (vaultHandle > 0) MainActivity.vaultStreamClose(vaultHandle);
                 synchronized (Player.this) {
                     if (p != mp) return;
                 }

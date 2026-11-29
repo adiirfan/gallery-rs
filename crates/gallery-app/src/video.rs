@@ -75,6 +75,15 @@ pub fn open(app: &AndroidApp, id: i64, tex: glow::Texture) {
     });
 }
 
+pub fn open_vault(app: &AndroidApp, handle: i64, tex: glow::Texture) {
+    FRAME.store(false, Ordering::Release);
+    EVENTS.lock().unwrap().clear();
+    call(app, "open_vault", |env, a| {
+        env.call_method(a, jni_str!("videoOpenVault"), jni_sig!("(JI)V"), &[JValue::Long(handle), JValue::Int(tex.0.get() as i32)])?;
+        Ok(())
+    });
+}
+
 /// Take the newest frame into the texture (drawing thread only). Returns
 /// its texture-coordinate transform.
 pub fn update(app: &AndroidApp) -> Option<[f32; 16]> {

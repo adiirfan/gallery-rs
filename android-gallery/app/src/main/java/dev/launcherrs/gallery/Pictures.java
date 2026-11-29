@@ -7,18 +7,23 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.BitmapRegionDecoder;
+import android.graphics.Canvas;
 import android.graphics.ImageDecoder;
 import android.graphics.Matrix;
+import android.graphics.Paint;
 import android.graphics.Rect;
 import android.media.ExifInterface;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.MediaStore;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.HashMap;
 
 /** Full pictures for the viewer. Every picture comes back as a 16-byte
  *  header (width, height, full width, full height; little-endian ints,
@@ -182,5 +187,120 @@ final class Pictures {
             // A file without these details: show what we have.
         }
         return out;
+    }
+
+    /** Decode decrypted vault image bytes strictly in RAM (zero temp files).
+     *  Returns the same 16-byte header + premultiplied RGBA as decode(). */
+    static byte[] decodeBytes(byte[] rawBytes, int maxW, int maxH) {
+        if (rawBytes == null || rawBytes.length == 0) return null;
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                final int[] raw = new int[2];
+                ImageDecoder.Source src = ImageDecoder.createSource(ByteBuffer.wrap(rawBytes));
+                Bitmap b = ImageDecoder.decodeBitmap(src, (decoder, info, s) -> {
+                    int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                    raw[0] = w;
+                    raw[1] = h;
+                    float k = fitScale(w, h, maxW, maxH);
+                    decoder.setTargetSize(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                });
+                boolean swapped = (b.getWidth() > b.getHeight()) != (raw[0] > raw[1]) && raw[0] != raw[1];
+                return pack(b, swapped ? raw[1] : raw[0], swapped ? raw[0] : raw[1]);
+            }
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, o);
+            int w = o.outWidth, h = o.outHeight;
+            if (w <= 0 || h <= 0) return null;
+            float k = fitScale(w, h, maxW, maxH);
+            int sample = 1;
+            while (w / (sample * 2) >= w * k && h / (sample * 2) >= h * k) sample *= 2;
+            BitmapFactory.Options d = new BitmapFactory.Options();
+            d.inSampleSize = sample;
+            Bitmap b = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, d);
+            if (b == null) return null;
+            int orientation = 0;
+            try {
+                ExifInterface exif = new ExifInterface(new ByteArrayInputStream(rawBytes));
+                int tag = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                if (tag == ExifInterface.ORIENTATION_ROTATE_90) orientation = 90;
+                else if (tag == ExifInterface.ORIENTATION_ROTATE_180) orientation = 180;
+                else if (tag == ExifInterface.ORIENTATION_ROTATE_270) orientation = 270;
+            } catch (Exception ignored) {}
+            b = turn(b, orientation);
+            boolean sideways = orientation == 90 || orientation == 270;
+            return pack(b, sideways ? h : w, sideways ? w : h);
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    private static byte[] centerCropRgba(Bitmap src, int size) {
+        if (src == null || size <= 0) return null;
+        Bitmap out = null;
+        try {
+            out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(out);
+            int w = src.getWidth(), h = src.getHeight(), s = Math.min(w, h);
+            Rect r = new Rect((w - s) / 2, (h - s) / 2, (w - s) / 2 + s, (h - s) / 2 + s);
+            canvas.drawBitmap(src, r, new Rect(0, 0, size, size), new Paint(Paint.FILTER_BITMAP_FLAG));
+            ByteBuffer buf = ByteBuffer.allocate(size * size * 4);
+            out.copyPixelsToBuffer(buf);
+            return buf.array();
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        } finally {
+            src.recycle();
+            if (out != null) out.recycle();
+        }
+    }
+
+    /** Decode a square center-cropped premultiplied RGBA thumbnail from decrypted bytes in RAM. */
+    static byte[] decodeThumbBytes(byte[] rawBytes, int size) {
+        if (rawBytes == null || rawBytes.length == 0 || size <= 0) return null;
+        try {
+            Bitmap b;
+            if (Build.VERSION.SDK_INT >= 28) {
+                ImageDecoder.Source src = ImageDecoder.createSource(ByteBuffer.wrap(rawBytes));
+                b = ImageDecoder.decodeBitmap(src, (decoder, info, s) -> {
+                    int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                    int minSide = Math.max(1, Math.min(w, h));
+                    float k = Math.min(1f, (float) size / (float) minSide);
+                    decoder.setTargetSize(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+                    decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                });
+            } else {
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, o);
+                int minSide = Math.max(1, Math.min(o.outWidth, o.outHeight));
+                int sample = 1;
+                while (minSide / (sample * 2) >= size) sample *= 2;
+                BitmapFactory.Options d = new BitmapFactory.Options();
+                d.inSampleSize = sample;
+                b = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, d);
+            }
+            return centerCropRgba(b, size);
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /** Grab a square video thumbnail directly from Rust's VaultReader via MediaDataSource (zero disk, zero network). */
+    static byte[] videoThumbVault(long handle, int size) {
+        if (handle <= 0 || size <= 0) return null;
+        MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+        VaultDataSource ds = new VaultDataSource(handle);
+        try {
+            mmr.setDataSource(ds);
+            Bitmap frame = mmr.getFrameAtTime(-1);
+            return centerCropRgba(frame, size);
+        } catch (Exception | OutOfMemoryError e) {
+            return null;
+        } finally {
+            try { mmr.release(); } catch (Exception ignored) {}
+            ds.close();
+        }
     }
 }

@@ -3,6 +3,8 @@
 //! length and end; Exact or Instant; Keep sound; the size note. Saving
 //! runs on its own thread with the phone's video chip.
 
+use std::os::unix::io::IntoRawFd;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +53,8 @@ pub enum Action {
     Close,
     /// Saved; the new file's name.
     Saved(String),
+    /// Clipped a Private Vault video into a private internal temp file ready to encrypt into `.HoloVault`.
+    SavedVaultFile { name: String, temp_path: PathBuf },
     /// Choosing a part for something else (a GIF): this one.
     Picked(ClipRange),
 }
@@ -99,7 +103,12 @@ pub extern "system" fn Java_dev_launcherrs_gallery_MainActivity_onClipProgress<'
     }
 }
 
-type Outcome = Arc<Mutex<Option<Result<String, String>>>>;
+enum ClipSaveResult {
+    Public(Result<String, String>),
+    Vault(Result<(String, PathBuf), String>),
+}
+
+type Outcome = Arc<Mutex<Option<ClipSaveResult>>>;
 
 /// Where everything sits.
 struct Lay {
@@ -116,6 +125,8 @@ pub struct ClipScreen {
     app: AndroidApp,
     d: f32,
     item: MediaItem,
+    /// When editing a Private Vault video, holds the base `VaultReader` stream handle.
+    vault_handle: Option<i64>,
     range: ClipRange,
     exact: bool,
     keep_sound: bool,
@@ -176,6 +187,7 @@ impl ClipScreen {
             d,
             range: ClipRange::new(item.duration_ms),
             item,
+            vault_handle: None,
             exact: true,
             keep_sound: true,
             tex: None,
@@ -209,12 +221,84 @@ impl ClipScreen {
         s
     }
 
+    /// Clip an encrypted Private Vault video directly via `VaultDataSource`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_vault(app: &AndroidApp, d: f32, vault_handle: i64, name: String, size: u64, dur_ms: u64, w: u32, h: u32, orientation: u16) -> ClipScreen {
+        let generation = STRIP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        STRIP.lock().unwrap().clear();
+        let strip_h = crate::vault_screen::clone_stream_handle(vault_handle);
+        if strip_h > 0 {
+            let r = with_activity(app, |env, a| {
+                let args = [JValue::Long(strip_h), JValue::Int(FRAMES as i32), JValue::Int(thumbs::SIZE as i32), JValue::Int(generation as i32)];
+                env.call_method(a, jni_str!("clipStripVault"), jni_sig!("(JIII)V"), &args).map(|_| ())
+            });
+            if let Err(e) = r {
+                log::warn!("clip strip vault: {e}");
+                crate::vault_screen::close_stream_handle(strip_h);
+            }
+        }
+        let item = MediaItem {
+            id: 0,
+            kind: gallery_core::media::Kind::Video,
+            w: w.max(1),
+            h: h.max(1),
+            orientation,
+            duration_ms: dur_ms.max(1000),
+            size,
+            taken_ms: 0,
+            modified_ms: 0,
+            added_ms: 0,
+            favourite: false,
+            bucket_id: 0,
+            name,
+            folder: String::new(),
+            mime: "video/mp4".into(),
+            expires_ms: 0,
+        };
+        ClipScreen {
+            app: app.clone(),
+            d,
+            range: ClipRange::new(item.duration_ms),
+            item,
+            vault_handle: Some(vault_handle),
+            exact: true,
+            keep_sound: true,
+            tex: None,
+            video_draw: None,
+            opened: false,
+            prepared: false,
+            playing: false,
+            tm: None,
+            pos: 0,
+            want_seek: None,
+            last_seek: Instant::now(),
+            generation,
+            frames: vec![None; FRAMES],
+            press: None,
+            drag: None,
+            grab_dx: 0.0,
+            last: None,
+            bar: (Rect::new(0.0, 0.0, 0.0, 0.0), Rect::new(0.0, 0.0, 0.0, 0.0)),
+            saving: None,
+            note: None,
+            excluded: None,
+            picking: false,
+        }
+    }
+
+    pub fn is_vault(&self) -> bool {
+        self.vault_handle.is_some()
+    }
+
     pub fn free(mut self, gl: &Context) {
         if self.excluded.is_some() {
             exclude_gestures(&self.app, None);
         }
         if self.opened {
             video::close(&self.app);
+        }
+        if let Some(h) = self.vault_handle.take() {
+            crate::vault_screen::close_stream_handle(h);
         }
         if let Some(t) = self.tex.take() {
             unsafe { gl.delete_texture(t) };
@@ -272,7 +356,14 @@ impl ClipScreen {
         if !self.opened {
             self.opened = true;
             if let Some(t) = video::new_texture(gl) {
-                video::open(&self.app, self.item.id, t);
+                if let Some(vh) = self.vault_handle {
+                    let play_h = crate::vault_screen::clone_stream_handle(vh);
+                    if play_h > 0 {
+                        video::open_vault(&self.app, play_h, t);
+                    }
+                } else {
+                    video::open(&self.app, self.item.id, t);
+                }
                 self.tex = Some(t);
             }
         }
@@ -632,12 +723,19 @@ impl ClipScreen {
         self.note = None;
         PROGRESS.store(0, Ordering::Release);
         let out: Outcome = Arc::new(Mutex::new(None));
-        let (app, item, range, exact, keep) = (self.app.clone(), self.item.clone(), self.range, self.exact, self.keep_sound);
+        let (app, item, range, exact, keep, vault_handle) = (self.app.clone(), self.item.clone(), self.range, self.exact, self.keep_sound, self.vault_handle);
         let slot = out.clone();
         let spawned = std::thread::Builder::new().name("clip-save".into()).spawn(move || {
             let t0 = Instant::now();
-            let r = save(&app, &item, range, exact, keep);
-            log::info!("clip: {} in {:.1} s: {r:?}", if exact { "exact" } else { "instant" }, t0.elapsed().as_secs_f64());
+            let r = if let Some(vh) = vault_handle {
+                let res = save_vault(&app, vh, &item.name, range, exact, keep);
+                log::info!("vault clip: {} in {:.1} s: {}", if exact { "exact" } else { "instant" }, t0.elapsed().as_secs_f64(), if res.is_ok() { "ok" } else { "err" });
+                ClipSaveResult::Vault(res)
+            } else {
+                let res = save(&app, &item, range, exact, keep);
+                log::info!("clip: {} in {:.1} s: {res:?}", if exact { "exact" } else { "instant" }, t0.elapsed().as_secs_f64());
+                ClipSaveResult::Public(res)
+            };
             *slot.lock().unwrap() = Some(r);
             holo_platform::waker::wake();
         });
@@ -655,8 +753,9 @@ impl ClipScreen {
             Some(r) => {
                 self.saving = None;
                 match r {
-                    Ok(name) => Action::Saved(name),
-                    Err(msg) => {
+                    ClipSaveResult::Public(Ok(name)) => Action::Saved(name),
+                    ClipSaveResult::Vault(Ok((name, temp_path))) => Action::SavedVaultFile { name, temp_path },
+                    ClipSaveResult::Public(Err(msg)) | ClipSaveResult::Vault(Err(msg)) => {
                         if msg == CANT_EXACT {
                             self.exact = false;
                         }
@@ -667,6 +766,47 @@ impl ClipScreen {
             }
         }
     }
+}
+
+/// Write a vault video clip into an app-private temp file inside `internal_data_path()`
+/// (never public storage/MediaStore), ready to be encrypted straight into `.HoloVault`.
+fn save_vault(app: &AndroidApp, vault_handle: i64, orig_name: &str, range: ClipRange, exact: bool, keep_sound: bool) -> Result<(String, PathBuf), String> {
+    let base_dir = app.internal_data_path().unwrap_or_else(|| PathBuf::from("/data/local/tmp"));
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_path = base_dir.join(format!("vault_clip_{nonce}.mp4"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&temp_path)
+        .map_err(|_| "Couldn't create private temp file".to_string())?;
+    let fd = file.into_raw_fd();
+    let (start_us, end_us) = (range.start_ms as i64 * 1000, range.end_ms as i64 * 1000);
+    let err = with_activity(app, |env, a| -> jni::errors::Result<Option<String>> {
+        let args = [JValue::Long(vault_handle), JValue::Long(start_us), JValue::Long(end_us), JValue::Bool(exact), JValue::Bool(keep_sound), JValue::Int(fd)];
+        let o = env.call_method(a, jni_str!("clipRunVault"), jni_sig!("(JJJZZI)Ljava/lang/String;"), &args)?.l()?;
+        if o.is_null() {
+            return Ok(None);
+        }
+        let s = env.cast_local::<JString>(o)?;
+        Ok(Some(s.mutf8_chars(env)?.into()))
+    })
+    .map_err(|e| {
+        let _ = std::fs::remove_file(&temp_path);
+        format!("Couldn't save: {e}")
+    })?;
+    if let Some(msg) = err {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(msg);
+    }
+    let stem = std::path::Path::new(orig_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video");
+    Ok((format!("{stem}_clip.mp4"), temp_path))
 }
 
 /// Write the clip into a new file next to the original. Ok(its name).
