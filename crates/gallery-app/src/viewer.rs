@@ -12,7 +12,7 @@ use gallery_core::media::{Kind, MediaItem};
 use gallery_core::viewer_list::index_after_removal;
 use gallery_core::zoom::Zoom;
 use android_activity::AndroidApp;
-use glow::{Context, HasContext};
+use glow::Context;
 use holo_platform::fonts::Weight;
 use holo_platform::holo::{self, TEXT_QUIET, WHITE};
 use holo_platform::render::Renderer;
@@ -154,7 +154,6 @@ enum Mode {
 
 struct Video {
     id: i64,
-    tex: glow::Texture,
     prepared: bool,
     playing: bool,
     /// The newest frame's texture transform, once one has arrived.
@@ -196,8 +195,6 @@ pub struct Viewer {
     /// Tapped play: the video opens on the next frame (it needs the GL context).
     open_video: Option<i64>,
     video_draw: Option<VideoDraw>,
-    /// Textures of a video handed over to an editor, freed on the next draw.
-    dead_video: Vec<glow::Texture>,
     muted: bool,
     press: Option<Button>,
     last_tap: Option<(Instant, f32, f32)>,
@@ -234,7 +231,6 @@ impl Viewer {
             video: None,
             open_video: None,
             video_draw: None,
-            dead_video: Vec::new(),
             muted: false,
             press: None,
             last_tap: None,
@@ -303,9 +299,6 @@ impl Viewer {
 
     /// Free the graphics memory; call before dropping the viewer.
     pub fn free(mut self, gl: &Context) {
-        for tex in self.dead_video.drain(..) {
-            unsafe { gl.delete_texture(tex) };
-        }
         for (_, p) in self.pics.drain() {
             p.tex.free(gl);
         }
@@ -318,13 +311,12 @@ impl Viewer {
         for p in self.pending.drain(..) {
             p.cancel(gl);
         }
-        self.close_video(gl);
+        self.close_video();
     }
 
-    fn close_video(&mut self, gl: &Context) {
-        if let Some(v) = self.video.take() {
+    fn close_video(&mut self) {
+        if self.video.take().is_some() {
             video::close(&self.app);
-            unsafe { gl.delete_texture(v.tex) };
         }
         self.open_video = None;
     }
@@ -336,26 +328,21 @@ impl Viewer {
 
     /// Stop the video so an editor can use the player.
     pub fn release_video(&mut self) {
-        if let Some(v) = self.video.take() {
+        if self.video.take().is_some() {
             video::close(&self.app);
-            self.dead_video.push(v.tex);
         }
         self.open_video = None;
     }
 
     /// The player's news, the newest frame, and where playback is.
     fn tend_video(&mut self, gl: &Context) {
-        for tex in self.dead_video.drain(..) {
-            unsafe { gl.delete_texture(tex) };
-        }
         if let Some(id) = self.open_video.take()
             && Some(id) == self.current
         {
-            self.close_video(gl);
-            if let Some(tex) = video::new_texture(gl) {
-                video::open(&self.app, id, tex);
-                self.video = Some(Video { id, tex, prepared: false, playing: false, tm: None, pos: 0, dur: 0, drag: None });
-            }
+            self.close_video();
+            let tex = self.video_draw.get_or_insert_with(|| VideoDraw::new(gl).expect("video program")).oes_texture();
+            video::open(&self.app, id, tex);
+            self.video = Some(Video { id, prepared: false, playing: false, tm: None, pos: 0, dur: 0, drag: None });
         }
         let events = video::take_events();
         let Some(v) = self.video.as_mut() else { return };
@@ -369,7 +356,7 @@ impl Viewer {
                 video::Event::Completed | video::Event::Paused => v.playing = false,
                 video::Event::Error => {
                     self.toast = Some((Instant::now(), "Can't play this video".into()));
-                    self.close_video(gl);
+                    self.close_video();
                     return;
                 }
             }
@@ -495,7 +482,7 @@ impl Viewer {
         if let Some(t) = self.gif.take().and_then(|g| g.tex) {
             t.free(gl);
         }
-        self.close_video(gl);
+        self.close_video();
     }
 
     /// The part on screen needs more detail than the screen-size copy has.
@@ -619,10 +606,10 @@ impl Viewer {
                 pd.draw(gl, &reg.tex, (x + shift + rx as f32 * s, y + ry as f32 * s, rw as f32 * s, rh as f32 * s), (0.0, 0.0, 1.0, 1.0), screen);
             }
             let playing_here = self.video.as_ref().filter(|v| v.id == it.id && is_current);
-            let frame_tm = playing_here.and_then(|v| v.tm.map(|tm| (v.tex, tm)));
-            if let Some((tex, tm)) = frame_tm {
+            let frame_tm = playing_here.and_then(|v| v.tm);
+            if let Some(tm) = frame_tm {
                 let vd = self.video_draw.get_or_insert_with(|| VideoDraw::new(gl).expect("video program"));
-                vd.draw(gl, tex, (x + shift, y, w, h), &tm, screen);
+                vd.draw(gl, (x + shift, y, w, h), &tm, screen);
             } else if it.kind == Kind::Video || (!self.pics.contains_key(&it.id) && gif_tex.is_none()) {
                 // Until the picture (or the video's first frame) arrives: its thumbnail.
                 let side = (f.w.min(f.h) * 0.6).min(w.max(h));

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use android_activity::AndroidApp;
 use gallery_core::format;
 use gallery_core::media::{Kind, MediaItem};
-use glow::{Context, HasContext};
+use glow::Context;
 use holo_platform::fonts::Weight;
 use holo_platform::holo::{self, BAR, BLACK, DIVIDER, TEXT_QUIET, WHITE};
 use holo_platform::jni_util::with_activity;
@@ -953,16 +953,14 @@ impl VaultViewer {
         }
     }
 
-    fn stop_video(&mut self, app: &AndroidApp, gl: Option<&Context>) {
+    fn stop_video(&mut self, app: &AndroidApp, _gl: Option<&Context>) {
         if self.video_id.is_some() || self.video_tex.is_some() {
             video::close(app);
             self.video_id = None;
             self.video_prepared = false;
             self.video_playing = false;
             self.video_error = false;
-            if let (Some(g), Some(t)) = (gl, self.video_tex.take()) {
-                unsafe { g.delete_texture(t) };
-            }
+            self.video_tex = None;
         }
     }
 
@@ -1711,19 +1709,10 @@ impl VaultScreen {
             if let Some(v) = self.viewer.as_mut()
                 && v.video_id.as_deref() == Some(id.as_str())
             {
-                if v.video_draw.is_none() {
-                    v.video_draw = VideoDraw::new(gl);
-                }
-                if let Some(old) = v.video_tex.take() {
-                    unsafe { gl.delete_texture(old) };
-                }
-                if let Some(tex) = video::new_texture(gl) {
-                    v.video_tex = Some(tex);
-                    video::open_vault(&self.app, handle, tex);
-                } else {
-                    streams_map().lock().unwrap().remove(&handle);
-                    v.video_error = true;
-                }
+                let vd = v.video_draw.get_or_insert_with(|| VideoDraw::new(gl).expect("video program"));
+                let tex = vd.oes_texture();
+                v.video_tex = Some(tex);
+                video::open_vault(&self.app, handle, tex);
             } else {
                 streams_map().lock().unwrap().remove(&handle);
             }
@@ -2003,7 +1992,7 @@ impl VaultScreen {
                 if let Some(tm) = video::update(&self.app) {
                     v.video_tm = tm;
                 }
-                if let (Some(vd), Some(tex)) = (v.video_draw.as_ref(), v.video_tex)
+                if let (Some(vd), Some(_tex)) = (v.video_draw.as_ref(), v.video_tex)
                     && v.video_prepared
                 {
                     let (vw, vh) = (v.video_dims.0.max(1) as f32, v.video_dims.1.max(1) as f32);
@@ -2013,7 +2002,7 @@ impl VaultScreen {
                     let dh = vh * scale;
                     let dx = (sw - dw) / 2.0 + v.swipe_dx;
                     let dy = (sh - dh) / 2.0;
-                    vd.draw(gl, tex, (dx, dy, dw, dh), &v.video_tm, screen);
+                    vd.draw(gl, (dx, dy, dw, dh), &v.video_tm, screen);
                     if v.video_playing {
                         anim = true;
                     }

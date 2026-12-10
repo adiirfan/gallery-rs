@@ -16,6 +16,7 @@ holo-platform = { path = "../platform" }
 holo-vault = { path = "../vault" }
 
 [target.'cfg(target_os = "android")'.dependencies]
+holo-video-gl = { git = "https://github.com/adiirfan/holo-player", tag = "v0.4.0" }
 android-activity = { version = "0.6.1", features = ["native-activity"] }
 ndk = "0.9"
 glow = "0.18"

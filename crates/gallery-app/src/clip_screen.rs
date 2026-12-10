@@ -13,7 +13,7 @@ use android_activity::AndroidApp;
 use gallery_core::clip::{estimate_bytes, length_label, time_label, ClipRange};
 use gallery_core::format;
 use gallery_core::media::MediaItem;
-use glow::{Context, HasContext};
+use glow::Context;
 use holo_platform::fonts::Weight;
 use holo_platform::holo::{self, WHITE};
 use holo_platform::jni_util::with_activity;
@@ -301,7 +301,7 @@ impl ClipScreen {
             crate::vault_screen::close_stream_handle(h);
         }
         if let Some(t) = self.tex.take() {
-            unsafe { gl.delete_texture(t) };
+            let _ = t;
         }
         if let Some(v) = self.video_draw.take() {
             v.free(gl);
@@ -355,17 +355,16 @@ impl ClipScreen {
         crate::photo_tex::PhotoDraw::clear(gl, screen);
         if !self.opened {
             self.opened = true;
-            if let Some(t) = video::new_texture(gl) {
-                if let Some(vh) = self.vault_handle {
-                    let play_h = crate::vault_screen::clone_stream_handle(vh);
-                    if play_h > 0 {
-                        video::open_vault(&self.app, play_h, t);
-                    }
-                } else {
-                    video::open(&self.app, self.item.id, t);
+            let t = self.video_draw.get_or_insert_with(|| VideoDraw::new(gl).expect("video program")).oes_texture();
+            if let Some(vh) = self.vault_handle {
+                let play_h = crate::vault_screen::clone_stream_handle(vh);
+                if play_h > 0 {
+                    video::open_vault(&self.app, play_h, t);
                 }
-                self.tex = Some(t);
+            } else {
+                video::open(&self.app, self.item.id, t);
             }
+            self.tex = Some(t);
         }
         for e in video::take_events() {
             match e {
@@ -400,10 +399,10 @@ impl ClipScreen {
         {
             self.tm = Some(tm);
         }
-        if let (Some(tex), Some(tm)) = (self.tex, self.tm) {
+        if let (Some(_tex), Some(tm)) = (self.tex, self.tm) {
             let dest = self.video_rect(&self.lay(&f).preview);
             let vd = self.video_draw.get_or_insert_with(|| VideoDraw::new(gl).expect("video program"));
-            vd.draw(gl, tex, (dest.x, dest.y, dest.w, dest.h), &tm, screen);
+            vd.draw(gl, (dest.x, dest.y, dest.w, dest.h), &tm, screen);
         }
     }
 

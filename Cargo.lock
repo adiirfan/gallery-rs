@@ -315,6 +315,7 @@ dependencies = [
  "glow",
  "holo-platform",
  "holo-vault",
+ "holo-video-gl",
  "jni",
  "launcher-core",
  "launcher-draw",
@@ -421,6 +422,15 @@ dependencies = [
  "serde",
  "serde_json",
  "zeroize",
+]
+
+[[package]]
+name = "holo-video-gl"
+version = "0.4.0"
+source = "git+https://github.com/adiirfan/holo-player?tag=v0.4.0#1f2b4dccf8cc43e2153055ab8d676908e5b12b33"
+dependencies = [
+ "glow",
+ "log",
 ]
 
 [[package]]
